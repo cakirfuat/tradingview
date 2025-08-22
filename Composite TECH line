@@ -1,0 +1,312 @@
+//@version=5
+indicator("Composite TECH Line (Debug) – v0.2", overlay=true, max_labels_count=500, max_lines_count=500)
+
+//========================
+// ====== INPUTS =========
+//========================
+
+// --- Ağırlıklar (teknik toplamı ~1 olacak şekilde başlayın; gerekirse normalizasyon yapıyoruz)
+wRSI   = input.float(0.34, "RSI Weight", minval=0, step=0.01)
+wMACD  = input.float(0.33, "MACD Weight", minval=0, step=0.01)
+wEMA   = input.float(0.33, "EMA Weight", minval=0, step=0.01)
+
+// --- Katsayı setleri (beş durum: Neg2, Neg1, Nötr, Poz1, Poz2)
+grpRsi = "RSI Coeffs"
+rsi_k_neg2 = input.float(0.90, "RSI k Neg2 (en olumsuz)", minval=0.5, maxval=1.5, step=0.01, group=grpRsi)
+rsi_k_neg1 = input.float(0.96, "RSI k Neg1",            minval=0.5, maxval=1.5, step=0.01, group=grpRsi)
+rsi_k_neut = input.float(1.00, "RSI k Neutral",         minval=0.5, maxval=1.5, step=0.01, group=grpRsi)
+rsi_k_pos1 = input.float(1.06, "RSI k Pos1",            minval=0.5, maxval=1.5, step=0.01, group=grpRsi)
+rsi_k_pos2 = input.float(1.12, "RSI k Pos2 (en olumlu)",minval=0.5, maxval=1.5, step=0.01, group=grpRsi)
+
+grpMacd = "MACD Coeffs"
+macd_k_neg2 = input.float(0.90, "MACD k Neg2", minval=0.5, maxval=1.5, step=0.01, group=grpMacd)
+macd_k_neg1 = input.float(0.96, "MACD k Neg1", minval=0.5, maxval=1.5, step=0.01, group=grpMacd)
+macd_k_neut = input.float(1.00, "MACD k Neutral", minval=0.5, maxval=1.5, step=0.01, group=grpMacd)
+macd_k_pos1 = input.float(1.06, "MACD k Pos1", minval=0.5, maxval=1.5, step=0.01, group=grpMacd)
+macd_k_pos2 = input.float(1.12, "MACD k Pos2", minval=0.5, maxval=1.5, step=0.01, group=grpMacd)
+
+// --- RSI parametreleri
+grpRsiPar = "RSI Params"
+rsiLen = input.int(14, "RSI Length", minval=2, group=grpRsiPar)
+// Sabit bantlar (adaptifi sonra ekleyebiliriz; önce deterministik gidelim)
+rsi_t1 = input.float(30.0, "RSI T1 (alt)", group=grpRsiPar)
+rsi_t2 = input.float(40.0, "RSI T2",       group=grpRsiPar)
+rsi_t3 = input.float(60.0, "RSI T3",       group=grpRsiPar)
+rsi_t4 = input.float(70.0, "RSI T4 (üst)", group=grpRsiPar)
+
+// --- MACD parametreleri
+grpMacdPar = "MACD Params"
+fastLen   = input.int(12, "MACD Fast EMA", minval=1, group=grpMacdPar)
+slowLen   = input.int(26, "MACD Slow EMA", minval=2, group=grpMacdPar)
+sigLen    = input.int(9,  "MACD Signal",   minval=1, group=grpMacdPar)
+
+// --- EMA modu
+grpEma = "EMA Mode & Params"
+emaMode = input.string("Ribbon", "EMA Mode", options=["Ribbon", "Distance"], group=grpEma)
+
+// Ribbon için
+emaLen1 = input.int(21, "EMA1 (kısa)", minval=2, group=grpEma)
+emaLen2 = input.int(50, "EMA2 (orta)", minval=2, group=grpEma)
+emaLen3 = input.int(100,"EMA3 (uzun)", minval=2, group=grpEma)
+
+// Distance için
+distLen   = input.int(21, "Distance EMA Len", minval=2, group=grpEma)
+distATR   = input.bool(true, "Normalize by ATR?", group=grpEma)
+distBands = input.string("MeanRevert", "Distance Policy", options=["MeanRevert","Momentum"], group=grpEma)
+// Distance bant yüzdeleri / çok basit eşikler
+d_t1 = input.float(-2.0, "Dist T1 (en alt)", step=0.1, group=grpEma)
+d_t2 = input.float(-0.8, "Dist T2",          step=0.1, group=grpEma)
+d_t3 = input.float(0.8,  "Dist T3",          step=0.1, group=grpEma)
+d_t4 = input.float(2.0,  "Dist T4 (en üst)", step=0.1, group=grpEma)
+
+// --- Manipülasyon kombinasyonu
+grpComb = "Combination & Smoothing"
+minMult = input.float(0.85, "Min Mult", step=0.01, group=grpComb)
+maxMult = input.float(1.20, "Max Mult", step=0.01, group=grpComb)
+smoothLen = input.int(21, "Smooth EMA on Synthetic", minval=1, group=grpComb)  // Artırıldı: 13 -> 21
+threshold = input.float(0.5, "Min Cross Distance (%)", minval=0.0, step=0.1, group=grpComb) / 100  // Yeni: Eşik değeri
+
+// --- Çıkış & TSL Parametreleri
+grpExit = "Exit & TSL"
+atrMult_v3  = input.float(3.0, "ATR Mult (V3 - Chandelier)", step=0.1, group=grpExit)
+atrMult_TSL = input.float(1.4, "ATR Mult (TSL after TP2)",   step=0.1, group=grpExit)  // yakın takip
+
+// --- Debug
+showDebug = input.bool(true, "Show Debug Table", group="Debug")
+
+//==================================================
+// ============== CALCULATIONS =====================
+//==================================================
+
+// --- RSI 5-state
+rsi = ta.rsi(close, rsiLen)
+rsi_state =
+     rsi <= rsi_t1 ? -2 :
+     rsi <= rsi_t2 ? -1 :
+     rsi <  rsi_t3 ?  0 :
+     rsi <= rsi_t4 ?  1 : 2
+
+rsi_coeff = rsi_state == -2 ? rsi_k_neg2 : rsi_state == -1 ? rsi_k_neg1 : rsi_state ==  0 ? rsi_k_neut : rsi_state ==  1 ? rsi_k_pos1 : rsi_k_pos2
+
+// --- MACD 5-state
+[macdLine, signalLine, hist] = ta.macd(close, fastLen, slowLen, sigLen)
+
+// yön ve güç için basit bir sınıflayıcı
+macdPos    = macdLine > 0
+macdNeg    = macdLine < 0
+bullCross  = ta.crossover(macdLine, signalLine)
+bearCross  = ta.crossunder(macdLine, signalLine)
+histRising = hist > hist[1]
+histFalling= hist < hist[1]
+
+// Sınıflar:
+macd_state =
+     (macdPos and (bullCross or (histRising and macdLine > signalLine))) ?  2 :
+     (macdPos and not (histRising and macdLine > signalLine))            ?  1 :
+     (math.abs(macdLine) < 0.0000001)                                     ?  0 :
+     (macdNeg and not (histFalling and macdLine < signalLine))            ? -1 : -2
+
+macd_coeff = macd_state == -2 ? macd_k_neg2 :
+             macd_state == -1 ? macd_k_neg1 :
+             macd_state ==  0 ? macd_k_neut :
+             macd_state ==  1 ? macd_k_pos1 : macd_k_pos2
+
+// --- EMA factor (iki alternatiften biri aktif)
+ema1 = ta.ema(close, emaLen1)
+ema2 = ta.ema(close, emaLen2)
+ema3 = ta.ema(close, emaLen3)
+
+float ema_coeff = na
+int   ema_state = 0
+
+if emaMode == "Ribbon"
+    isUp   = ema1 > ema2 and ema2 > ema3
+    isDown = ema1 < ema2 and ema2 < ema3
+    ema_state := isUp ? 2 : isDown ? -2 : 0
+    ema_coeff := ema_state == -2 ? 0.92 : ema_state == -1 ? 0.96 : ema_state == 0 ? 1.00 : ema_state == 1 ? 1.06 : 1.12
+else
+    baseE   = ta.ema(close, distLen)
+    dist    = close - baseE
+    denom   = distATR ? ta.atr(distLen) : baseE * 0.01
+    nd      = denom != 0.0 ? (dist / denom) * 1.0 : 0.0
+
+    if distBands == "MeanRevert"
+        ema_state := nd <= d_t1 ?  2 :
+                     nd <= d_t2 ?  1 :
+                     nd <   d_t3 ?  0 :
+                     nd <= d_t4 ? -1 : -2
+    else
+        ema_state := nd <= d_t1 ? -2 :
+                     nd <= d_t2 ? -1 :
+                     nd <   d_t3 ?  0 :
+                     nd <= d_t4 ?  1 : 2
+
+    ema_coeff := ema_state == -2 ? 0.92 : ema_state == -1 ? 0.96 : ema_state == 0 ? 1.00 : ema_state == 1 ? 1.06 : 1.12
+
+//==============================
+// ==== COMBINATION LAYER ======
+//==============================
+
+wSum = wRSI + wMACD + wEMA
+nwRSI  = wSum != 0 ? wRSI  / wSum : 0.0
+nwMACD = wSum != 0 ? wMACD / wSum : 0.0
+nwEMA  = wSum != 0 ? wEMA  / wSum : 0.0
+
+mult_raw = 1.0 + (nwRSI  * (rsi_coeff  - 1.0)) + (nwMACD * (macd_coeff - 1.0)) + (nwEMA  * (ema_coeff  - 1.0))
+mult = math.max(minMult, math.min(maxMult, mult_raw))
+
+synthetic   = close * mult
+syntheticMA = ta.ema(synthetic, smoothLen)
+
+//==============================
+// ========= PLOTS =============
+//==============================
+
+plot(syntheticMA, title="Synthetic EMA-like Line", linewidth=2)
+plot(ta.ema(close, emaLen1), title="Price EMA (short)", linewidth=1, color=color.new(color.gray, 30))
+
+//==============================
+// ======= DEBUG PANEL =========
+//==============================
+
+var bool buySignal  = na
+var bool sellSignal = na
+
+// Önceki çubukta çaprazlama tespiti
+bool initialBuy  = ta.crossunder(syntheticMA[1], close[1])
+bool initialSell = ta.crossover (syntheticMA[1], close[1])
+
+// Kalıcılık ve eşik kontrolü
+buySignal  := initialBuy  and (syntheticMA < close) and math.abs(syntheticMA[1] - close[1]) > (close[1] * threshold)
+sellSignal := initialSell and (syntheticMA > close) and math.abs(syntheticMA[1] - close[1]) > (close[1] * threshold)
+
+// === One-shot / alternating signal gate ===
+var int lastSignal = 0   // 1 = buy, -1 = sell, 0 = none
+bool buyGate  = (lastSignal != 1)
+bool sellGate = (lastSignal != -1)
+buySignal  := buySignal  and buyGate
+sellSignal := sellSignal and sellGate
+
+// ===== SELL LOGIC VARIANTS (base events for TP logic) =====
+
+// Eski simetrik sell'i devre dışı bırak (tam kapanış artık TSL ile gelecek)
+sellSignal := false
+
+// Yardımcı: moda bağımsız normalize mesafe (ATR veya %)
+baseE2   = ta.ema(close, distLen)
+denom2   = distATR ? ta.atr(distLen) : baseE2 * 0.01
+nd_proxy = denom2 != 0.0 ? (close - baseE2) / denom2 : 0.0
+
+// --- V2: Aşırı Uzama → Mean-Revert
+sell_v2 = (nd_proxy >= d_t4 and (nd_proxy < nd_proxy[1] or syntheticMA > close)) or (rsi[1] > rsi_t4 and rsi < rsi[1] and syntheticMA > close)
+
+// --- V3: Chandelier / ATR Takipli (event olarak; kapanış değil)
+var float highestSinceBuy = na
+if lastSignal == 1
+    highestSinceBuy := na(highestSinceBuy) ? close : math.max(highestSinceBuy, close)
+else
+    highestSinceBuy := na
+atrV = ta.atr(distLen)
+sell_v3 = (lastSignal == 1) and not na(highestSinceBuy) and (close < (highestSinceBuy - atrMult_v3 * atrV)) and (syntheticMA > close)
+
+// --- Kombinasyon (2 + 3)
+sell_2_3 = sell_v2 or sell_v3
+
+//==============================
+// ==== TP1 / TP2 & TSL STATE ==
+//==============================
+
+var bool tp1_done   = false
+var bool tp2_done   = false
+var bool tslActive  = false
+var float tslHigh   = na
+var int   tslStartB = na
+
+// Bu bar özelinde tetiklenen TP olayları (etiket için)
+tp1Trigger = false
+tp2Trigger = false
+
+// Sadece long modunda (son sinyal buy ise) TP/TSL çalışsın
+inLong = (lastSignal == 1)
+
+// --- TP1 ve TP2 sıralaması (sell_2_3 ve sell_v3'ten gelen ilk iki sinyal)
+// Aynı barda ikisi de gelirse deterministik sıra: önce sell_2_3, sonra sell_v3
+if inLong
+    if not tp1_done
+        if sell_2_3
+            tp1_done   := true
+            tp1Trigger := true
+        if not tp1_done and sell_v3
+            tp1_done   := true
+            tp1Trigger := true
+   // TP2
+    if tp1_done and not tp2_done
+        // Bu bar içinde hâlâ kullanılmamış olanı sırayla ata
+        // Eğer TP1 bu barda sell_2_3 ile geldiyse, aynı barda sell_v3 varsa TP2 olur.
+        if (sell_2_3 and not tp2_done and not (tp1Trigger)) or (sell_2_3 and not tp2_done and tp1Trigger and not sell_v3)
+            tp2_done   := true
+            tp2Trigger := true
+        // İkinci seçenek: sell_v3
+        if tp1_done and not tp2_done and not tp1Trigger and sell_v3
+            tp2_done   := true
+            tp2Trigger := true
+
+
+// --- TP1 / TP2 etiketleri
+if tp1Trigger
+    label.new(bar_index, high, "TP1", yloc=yloc.abovebar, color=color.new(color.teal, 0), textcolor=color.white, style=label.style_label_down)
+if tp2Trigger
+    label.new(bar_index, high, "TP2", yloc=yloc.abovebar, color=color.new(color.blue, 0), textcolor=color.white, style=label.style_label_down)
+
+// --- TP2 sonrası Trailing Stop aktifleşir
+if inLong and tp1_done and tp2_done and not tslActive
+    tslActive := true
+    tslHigh   := close
+    tslStartB := bar_index
+
+// TSL yüksek zirveyi izler ve yakın ATR ile stop belirler
+sellSignal_TSL = false
+if tslActive and inLong
+    tslHigh := math.max(tslHigh, close)
+    tslStop = tslHigh - atrMult_TSL * atrV
+    // TSL tetikleyici (TSL açıldığı barın hemen kendisinde kapanış yapmasın)
+    if (close < tslStop) and (bar_index > nz(tslStartB))
+        sellSignal_TSL := true
+
+// Nihai kapanış sinyali yalnızca TSL ile
+sellSignal := sellSignal_TSL and sellGate
+
+// Sinyal oluştuktan sonra son sinyal tipini kilitle ve state resetle
+if buySignal
+    lastSignal := 1
+    // Yeni pozisyon: TP/TSL state reset
+    tp1_done := false
+    tp2_done := false
+    tslActive := false
+    tslHigh := na
+    tslStartB := na
+else if sellSignal
+    lastSignal := -1
+    // Pozisyon kapandı: state temizle
+    tp1_done := false
+    tp2_done := false
+    tslActive := false
+    tslHigh := na
+    tslStartB := na
+
+// --- Etiketler ---
+if buySignal
+    label.new(bar_index[1], low[1], "al", yloc=yloc.belowbar, color=color.new(color.green, 0), textcolor=color.white, style=label.style_label_up)
+
+if sellSignal
+    label.new(bar_index, high, "TSL", yloc=yloc.abovebar, color=color.new(color.red, 0), textcolor=color.white, style=label.style_label_down)
+
+// --- Tek alarm için mesaj değişkeni ---
+if buySignal    
+    alert("BUY — {{ticker}} {{interval}} @ {{close}}", alert.freq_once_per_bar)
+if tp1Trigger   
+    alert("TP1 — {{ticker}} {{interval}} @ {{close}}", alert.freq_once_per_bar)
+if tp2Trigger   
+    alert("TP2 — {{ticker}} {{interval}} @ {{close}}", alert.freq_once_per_bar)
+if sellSignal   
+    alert("SL — {{ticker}} {{interval}} @ {{close}}",  alert.freq_once_per_bar)
